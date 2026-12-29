@@ -30,6 +30,8 @@ const os = require('os');
 const crypto = require('crypto');
 const dns = require('dns');
 
+const { createAgyTools } = require('./agy');
+
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
@@ -37,8 +39,15 @@ const dns = require('dns');
 const args = process.argv.slice(2);
 function argValue(name, fallback) {
   const i = args.indexOf(name);
-  return i >= 0 && args[i + 1] ? args[i + 1] : fallback;
+  if (i >= 0 && args[i + 1]) return args[i + 1];
+  const eq = args.find(a => a.startsWith(name + '='));
+  return eq ? eq.slice(name.length + 1) : fallback;
 }
+const STDIO_MODE = args.includes('--stdio');
+const AGY_MODE_RAW = (argValue('--agy', '') || (args.includes('--enable-agy') ? 'write' : '') || process.env.EASY_MCP_AGY || (STDIO_MODE ? 'write' : 'off')).toLowerCase();
+let AGY_MODE = ['off', 'read', 'write'].includes(AGY_MODE_RAW) ? AGY_MODE_RAW : 'off';
+const AGY_SSH = argValue('--agy-ssh', process.env.EASY_MCP_AGY_SSH || '');
+const AGY_BIN = argValue('--agy-bin', process.env.AGY_BIN || '');
 const PORT = Number(process.env.EASY_MCP_PORT || argValue('--port', '9494'));
 let TOKEN = process.env.EASY_MCP_TOKEN || argValue('--token', '');
 // Fail closed: never run unauthenticated. If no token was passed in (direct
@@ -588,7 +597,8 @@ const TOOLS = [
     description: 'Switch the project folder all tools operate on.',
     inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
     run: ({ path: p }) => { setProject(p); return `Project folder: ${projectRoot}`; }
-  }
+  },
+  ...createAgyTools(() => ({ sshHost: AGY_SSH, agyBin: AGY_BIN }))
 ];
 
 function setProject(p) {
@@ -602,11 +612,21 @@ function setProject(p) {
   saveRecents();
 }
 
-const READ_ONLY_TOOLS = new Set(['read_file', 'read_files', 'list_directory', 'search_files', 'get_file_info', 'job_status', 'list_jobs', 'git_status', 'git_diff', 'fetch_url', 'get_current_project']);
+const READ_ONLY_TOOLS = new Set([
+  'read_file', 'read_files', 'list_directory', 'search_files', 'get_file_info',
+  'job_status', 'list_jobs', 'git_status', 'git_diff', 'fetch_url', 'get_current_project',
+  'agy_status', 'agy_projects', 'agy_sessions', 'agy_read', 'agy_skills', 'agy_wait'
+]);
+function isAgyToolAllowed(t) {
+  if (!t.agy) return true;
+  if (AGY_MODE === 'off') return false;
+  if (t.agy === 'write' && AGY_MODE !== 'write') return false;
+  return true;
+}
 function toolList() {
   // The AI must not move its own jail: set_project is hidden while the folder
   // jail is on (the human switches projects in the dashboard instead).
-  return TOOLS.filter(t => SKIP_JAIL || t.name !== 'set_project').map(t => ({
+  return TOOLS.filter(t => (SKIP_JAIL || t.name !== 'set_project') && isAgyToolAllowed(t)).map(t => ({
     name: t.name,
     description: t.description,
     inputSchema: t.inputSchema,
@@ -620,6 +640,7 @@ async function callTool(name, toolArgs) {
   const tool = TOOLS.find(t => t.name === name);
   if (!tool) throw new Error(`Unknown tool: ${name}`);
   if (name === 'set_project' && !SKIP_JAIL) throw new Error('set_project is disabled while the folder jail is on; switch projects in the Easy MCP dashboard');
+  if (tool.agy && !isAgyToolAllowed(tool)) throw new Error(`Antigravity tool ${name} is disabled (current --agy mode: ${AGY_MODE}). Restart with --agy=read or --agy=write.`);
   if (READ_ONLY && tool.write) throw new Error('Server is read-only');
   if (DISABLE_SHELL && tool.shell) throw new Error('Shell is off (the default). If you need to run tests or a build, ask the user to turn on Shell in the Easy MCP dashboard.');
   const t0 = Date.now();
@@ -2152,15 +2173,51 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.on('error', (err) => {
-  if (err.code === 'EADDRINUSE') {
-    console.error(`Port ${PORT} is already in use — Easy MCP may already be running. Stop the old instance or use --port <n>.`);
-    process.exit(1);
-  }
-  throw err;
-});
-server.listen(PORT, '127.0.0.1', () => {
-  console.log(`Easy MCP server on http://127.0.0.1:${PORT} — project: ${projectRoot}`);
-  startTunnel(tunnelMode).catch(err => { tunnelError = err.message; });
-  if (SKIP_JAIL) console.log('WARNING: --dangerously-skip-jail is ON. The AI can access the whole machine.');
-});
+if (STDIO_MODE) {
+  let buf = '';
+  let inFlight = 0;
+  let stdinEnded = false;
+  const maybeExit = () => { if (stdinEnded && inFlight === 0) process.exit(0); };
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (chunk) => {
+    buf += chunk;
+    let idx;
+    while ((idx = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
+      if (!line) continue;
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch (e) {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }) + '\n');
+        continue;
+      }
+      inFlight++;
+      Promise.resolve(handleRpc(msg)).then((out) => {
+        if (out) process.stdout.write(JSON.stringify(out) + '\n');
+      }, (e) => {
+        if (msg && msg.id !== undefined) {
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: e.message } }) + '\n');
+        }
+      }).finally(() => {
+        inFlight--;
+        maybeExit();
+      });
+    }
+  });
+  process.stdin.on('end', () => { stdinEnded = true; maybeExit(); });
+} else {
+  server.on('error', (err) => {
+    if (err.code === 'EADDRINUSE') {
+      console.error(`Port ${PORT} is already in use — Easy MCP may already be running. Stop the old instance or use --port <n>.`);
+      process.exit(1);
+    }
+    throw err;
+  });
+  server.listen(PORT, '127.0.0.1', () => {
+    console.log(`Easy MCP server on http://127.0.0.1:${PORT} — project: ${projectRoot}`);
+    startTunnel(tunnelMode).catch(err => { tunnelError = err.message; });
+    if (SKIP_JAIL) console.log('WARNING: --dangerously-skip-jail is ON. The AI can access the whole machine.');
+  });
+}

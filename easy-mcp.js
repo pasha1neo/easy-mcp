@@ -56,9 +56,16 @@ function checkForUpdate() {
 }
 
 const args = process.argv.slice(2);
+if (args.includes('--stdio')) {
+  // Direct MCP stdio mode for `agy mcp add` / Claude / Cursor without HTTP, tunnel, or stdout noise.
+  require(path.join(__dirname, 'server.js'));
+  return;
+}
 function argValue(name, fallback) {
   const i = args.indexOf(name);
-  return i >= 0 && args[i + 1] ? args[i + 1] : fallback;
+  if (i >= 0 && args[i + 1]) return args[i + 1];
+  const eq = args.find(a => a.startsWith(name + '='));
+  return eq ? eq.slice(name.length + 1) : fallback;
 }
 let PORT = Number(argValue('--port', '9494'));
 function loadToken() {
@@ -145,6 +152,13 @@ async function main() {
   if (args.includes('--enable-shell')) serverArgs.push('--enable-shell');
   if (args.includes('--disable-shell')) serverArgs.push('--disable-shell');
   if (SKIP_JAIL) serverArgs.push('--dangerously-skip-jail');
+  if (args.includes('--enable-agy')) serverArgs.push('--enable-agy');
+  const agyMode = argValue('--agy', '');
+  if (agyMode) serverArgs.push('--agy', agyMode);
+  const agySsh = argValue('--agy-ssh', '');
+  if (agySsh) serverArgs.push('--agy-ssh', agySsh);
+  const agyBin = argValue('--agy-bin', '');
+  if (agyBin) serverArgs.push('--agy-bin', agyBin);
   const server = spawn(process.execPath, serverArgs, {
     env: { ...process.env, EASY_MCP_PORT: String(PORT), EASY_MCP_TOKEN: TOKEN, EASY_MCP_PROJECT: projectDir, ...(TUNNEL_MODE ? { EASY_MCP_TUNNEL: TUNNEL_MODE } : {}) },
     stdio: ['ignore', 'pipe', 'pipe']
