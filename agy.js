@@ -683,6 +683,69 @@ function createAgyTools(getConfig) {
         if (!args.session_id) throw new Error('session_id is required');
         return fmt(await waitSession(args.session_id, args.timeout_s || 60, cfg()));
       }
+    },
+    {
+      name: 'agy_restart',
+      agy: 'write',
+      description: 'Restart the agy remote-control daemon (stop && start) to reload MCP servers or apply CLI updates. Refuses if any chat has active or waiting turns unless force=true.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          force: { type: 'boolean', description: 'Force restart even if active/waiting chats are detected (default false)' },
+          name: { type: 'string', description: 'Optional instance name to pass to `agy remote-control start --name`' }
+        }
+      },
+      run: async (args) => {
+        const c = cfg();
+        const agy = shQuote(defaultAgyBin(c));
+        const force = Boolean(args.force);
+
+        if (!force) {
+          const srv = await runShell(`${agy} server status`, c, 15000);
+          const srvText = (srv.out + srv.err).trim();
+          const m = srvText.match(/Active turns:\s*(\d+)/i);
+          const activeTurns = m ? Number(m[1]) : 0;
+
+          let busyRows = [];
+          try {
+            busyRows = await dbQuery(
+              "SELECT conversation_id, title, status, has_waiting_steps, not_fully_idle " +
+              "FROM conversation_summaries WHERE IFNULL(non_top_level,0)=0 AND IFNULL(killed,0)=0 " +
+              "AND (status='CASCADE_RUN_STATUS_RUNNING' OR IFNULL(not_fully_idle,0)=1 OR IFNULL(has_waiting_steps,0)=1) " +
+              "ORDER BY last_modified_time DESC LIMIT 10",
+              [], c
+            );
+          } catch {}
+
+          if (activeTurns > 0 || busyRows.length > 0) {
+            return fmt({
+              restarted: false,
+              reason: 'Active or waiting tasks detected. Wait for them to finish or pass force=true.',
+              active_turns: activeTurns,
+              busy_sessions: busyRows.map(r => ({
+                id: r.conversation_id,
+                title: r.title || '',
+                status: shortStatus(r)
+              }))
+            });
+          }
+        }
+
+        const nameFlag = args.name ? ` --name ${shQuote(String(args.name).trim())}` : '';
+        const res = await runShell(`${agy} remote-control stop; sleep 1; ${agy} remote-control start${nameFlag}`, c, 30000);
+        await new Promise(r => setTimeout(r, 2000));
+        const [srvAfter, rcAfter] = await Promise.all([
+          runShell(`${agy} server status`, c, 15000),
+          runShell(`${agy} remote-control status`, c, 15000)
+        ]);
+        return fmt({
+          restarted: res.code === 0,
+          exit_code: res.code,
+          output: (res.out + res.err).trim(),
+          server: (srvAfter.out + srvAfter.err).trim(),
+          remote_control: (rcAfter.out + rcAfter.err).trim()
+        });
+      }
     }
   ];
 }
